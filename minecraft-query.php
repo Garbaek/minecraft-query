@@ -6,12 +6,18 @@ const SERVER_PORT = 25565; // query.port in server.properties, which can differ 
 
 const TIMEOUT = 2;          // Seconds to wait for each reply
 const ATTEMPTS = 2;         // UDP packets can get lost, so try again before giving up
-const SHOW_PLUGINS = false; // Plugin names and versions help attackers find known holes
+const SHOW_PLUGINS = true;  // Set to false to keep plugin names and versions off the page
+
+// Query doesn't report uptime, so the script remembers how long it has seen the server online.
+// Your web server must be able to write this file.
+const STATE_FILE = __DIR__ . '/minecraft-query-state.json';
+const MAX_GAP = 300;        // Seconds without a check before the uptime starts over
 
 /**
  * Fetches the full status of a Minecraft server with the Query protocol.
  *
- * @return array motd, version, software, plugins, map, online, max and players
+ * @return array motd, version, software, plugins, map, online, max, players, gametype, game, ip, port,
+ *               ping (milliseconds) and extra (other fields, which some servers add)
  * @throws RuntimeException if the server doesn't answer, or answers with something else
  */
 function queryMinecraft($host, $port, $timeout = TIMEOUT, $attempts = ATTEMPTS) {
@@ -29,7 +35,10 @@ function queryMinecraft($host, $port, $timeout = TIMEOUT, $attempts = ATTEMPTS) 
                 $session = pack('N', random_int(0, 0x7FFFFFFF) & 0x0F0F0F0F);
                 $token = (int) exchangePacket($socket, "\x09", $session, '', $timeout);
                 // The four extra bytes ask for the full status, with player names.
-                return parseStatus(exchangePacket($socket, "\x00", $session, pack('N', $token) . "\0\0\0\0", $timeout));
+                $start = microtime(true);
+                $reply = exchangePacket($socket, "\x00", $session, pack('N', $token) . "\0\0\0\0", $timeout);
+                $ping = (microtime(true) - $start) * 1000;
+                return parseStatus($reply) + ['ping' => $ping];
             } catch (RuntimeException $e) {
                 if ($attempt >= $attempts) {
                     throw $e;
@@ -83,7 +92,12 @@ function parseStatus($data) {
         throw new RuntimeException('The server sent a reply that could not be read.');
     }
     $players = explode("\0", (string) substr(implode("\0", array_slice($parts, $i + 1)), 10));
-    $info += ['hostname' => '', 'version' => '', 'plugins' => '', 'map' => ''];
+    // Some servers write "game type" with a space.
+    $info += [
+        'hostname' => '', 'version' => '', 'plugins' => '', 'map' => '', 'game_id' => '', 'hostip' => '', 'hostport' => '',
+        'gametype' => isset($info['game type']) ? $info['game type'] : '',
+    ];
+    $known = ['hostname', 'version', 'plugins', 'map', 'numplayers', 'maxplayers', 'game_id', 'hostip', 'hostport', 'gametype', 'game type'];
 
     // Sent as "Paper on 1.21.4: PluginA 1.0; PluginB 2.3". Vanilla servers leave it empty.
     $software = explode(': ', $info['plugins'], 2);
@@ -91,12 +105,17 @@ function parseStatus($data) {
     return [
         'motd' => $info['hostname'],
         'version' => $info['version'],
-        'software' => $software[0],
+        'software' => rtrim($software[0], ':'),
         'plugins' => isset($software[1]) ? explode('; ', $software[1]) : [],
         'map' => $info['map'],
         'online' => (int) $info['numplayers'],
         'max' => (int) $info['maxplayers'],
         'players' => array_map('cleanText', array_values(array_filter($players, 'strlen'))),
+        'gametype' => $info['gametype'],
+        'game' => $info['game_id'],
+        'ip' => $info['hostip'],
+        'port' => $info['hostport'],
+        'extra' => array_diff_key($info, array_flip($known)),
     ];
 }
 
@@ -113,35 +132,119 @@ function cleanText($text) {
     return trim(preg_replace('/§.|[^\P{Cc}\n]/u', '', $text));
 }
 
+/**
+ * Records the result of a check and returns what is known about the server over time.
+ *
+ * @param array|null $status The status, or null if the server didn't answer
+ * @return array|null since, seen and peak, or null if the file can't be used
+ */
+function trackServer($status) {
+    $file = @fopen(STATE_FILE, 'c+');
+    if (!$file || !flock($file, LOCK_EX)) {
+        error_log('minecraft-query: can\'t write ' . STATE_FILE . ', so uptime is not shown');
+        return null;
+    }
+    $now = time();
+    $server = md5(SERVER_HOST . ':' . SERVER_PORT); // Start over if the script is pointed at another server
+    $state = json_decode(stream_get_contents($file), true);
+    if (!isset($state['server']) || $state['server'] !== $server) {
+        $state = ['server' => $server, 'since' => null, 'seen' => null, 'peak' => 0];
+    }
+
+    if ($status === null) {
+        $state['since'] = null;
+    } else {
+        // After a long gap the server could have been down without anyone noticing.
+        if ($state['since'] === null || $now - $state['seen'] > MAX_GAP) {
+            $state['since'] = $now;
+        }
+        $state['seen'] = $now;
+        $state['peak'] = max($state['peak'], $status['online']);
+    }
+
+    rewind($file);
+    ftruncate($file, 0);
+    fwrite($file, json_encode($state));
+    fclose($file);
+    return $state;
+}
+
+// Turns seconds into for example "2 days, 3 hours".
+function duration($seconds) {
+    $parts = [];
+    foreach (['day' => 86400, 'hour' => 3600, 'minute' => 60] as $unit => $length) {
+        $count = (int) ($seconds / $length);
+        $seconds %= $length;
+        if ($count > 0) {
+            $parts[] = "$count $unit" . ($count === 1 ? '' : 's');
+        }
+    }
+    return $parts ? implode(', ', array_slice($parts, 0, 2)) : 'less than a minute';
+}
+
+// Everything to list about the server, as label => value.
+function describe($status, $state) {
+    $uptime = '';
+    if ($state) {
+        $seconds = time() - $state['since'];
+        $uptime = $seconds < 60 ? 'Counting from now' : 'At least ' . duration($seconds);
+    }
+    $editions = ['MINECRAFT' => 'Java', 'MINECRAFTPE' => 'Bedrock'];
+    $rows = [
+        'Players' => "{$status['online']} / {$status['max']}",
+        'Most players seen' => $state ? (string) $state['peak'] : '',
+        'Uptime' => $uptime,
+        'Response time' => max(1, (int) round($status['ping'])) . ' ms',
+        'Version' => $status['version'],
+        'Edition' => isset($editions[$status['game']]) ? $editions[$status['game']] : $status['game'],
+        'Software' => $status['software'],
+        'Map' => $status['map'],
+        'Game type' => $status['gametype'],
+        'Game port' => $status['port'],
+    ];
+    foreach ($status['extra'] as $name => $value) {
+        $rows[ucfirst(str_replace('_', ' ', cleanText((string) $name)))] = $value;
+    }
+    return array_filter($rows, 'strlen');
+}
+
 function html($text) {
     return htmlspecialchars($text, ENT_QUOTES, 'UTF-8');
 }
 
+$cli = PHP_SAPI === 'cli';
 // On the command line: php minecraft-query.php [host] [port]
-if (PHP_SAPI === 'cli') {
-    try {
-        $status = queryMinecraft($argv[1] ?? SERVER_HOST, (int) ($argv[2] ?? SERVER_PORT));
-    } catch (RuntimeException $e) {
-        fwrite(STDERR, $e->getMessage() . "\n");
+$host = $cli && isset($argv[1]) ? $argv[1] : SERVER_HOST;
+$port = $cli && isset($argv[2]) ? (int) $argv[2] : SERVER_PORT;
+
+$status = null;
+$error = '';
+try {
+    $status = queryMinecraft($host, $port);
+} catch (RuntimeException $e) {
+    $error = $e->getMessage();
+}
+// Only the server set above is tracked.
+$state = $host === SERVER_HOST && $port === SERVER_PORT ? trackServer($status) : null;
+$lastSeen = $status === null && $state && $state['seen'] ? 'Last seen online ' . duration(time() - $state['seen']) . ' ago.' : '';
+
+if ($cli) {
+    if ($status === null) {
+        fwrite(STDERR, rtrim("$error $lastSeen") . "\n");
         exit(1);
     }
-    echo "MOTD:     {$status['motd']}\n";
-    echo "Version:  {$status['version']}\n";
-    echo "Software: {$status['software']}\n";
-    echo "Plugins:  " . implode(', ', $status['plugins']) . "\n";
-    echo "Map:      {$status['map']}\n";
-    echo "Players:  {$status['online']}/{$status['max']}\n";
-    foreach ($status['players'] as $player) {
-        echo "  $player\n";
+    echo $status['motd'] . "\n\n";
+    foreach (describe($status, $state) + ['Server address' => $status['ip']] as $label => $value) {
+        echo str_pad("$label:", 19) . "$value\n";
+    }
+    foreach (['Plugins' => $status['plugins'], 'Online now' => $status['players']] as $label => $names) {
+        echo $names ? "\n$label:\n  " . implode("\n  ", $names) . "\n" : '';
     }
     exit;
 }
 
-$status = null;
-try {
-    $status = queryMinecraft(SERVER_HOST, SERVER_PORT);
-} catch (RuntimeException $e) {
-    error_log('minecraft-query: ' . $e->getMessage());
+if ($status === null) {
+    error_log("minecraft-query: $error");
 }
 
 header("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'");
@@ -167,29 +270,25 @@ header('Cache-Control: no-store');
 
     <?php if ($status === null): ?>
         <p><strong>Offline</strong></p>
-        <p>The server did not answer. Try again in a moment.</p>
+        <p>The server did not answer. <?= html($lastSeen) ?></p>
     <?php else: ?>
         <p><strong>Online</strong></p>
         <p class="motd"><?= html($status['motd']) ?></p>
         <table>
-            <tr><th>Players</th><td><?= $status['online'] ?> / <?= $status['max'] ?></td></tr>
-            <tr><th>Version</th><td><?= html($status['version']) ?></td></tr>
-            <?php if ($status['software'] !== ''): ?>
-                <tr><th>Software</th><td><?= html($status['software']) ?></td></tr>
-            <?php endif; ?>
-            <tr><th>Map</th><td><?= html($status['map']) ?></td></tr>
-            <?php if (SHOW_PLUGINS && $status['plugins']): ?>
-                <tr><th>Plugins</th><td><?= html(implode(', ', $status['plugins'])) ?></td></tr>
-            <?php endif; ?>
+            <?php foreach (describe($status, $state) as $label => $value): ?>
+                <tr><th><?= html($label) ?></th><td><?= html($value) ?></td></tr>
+            <?php endforeach; ?>
         </table>
-        <?php if ($status['players']): ?>
-            <h2>Online now</h2>
-            <ul>
-                <?php foreach ($status['players'] as $player): ?>
-                    <li><?= html($player) ?></li>
-                <?php endforeach; ?>
-            </ul>
-        <?php endif; ?>
+        <?php foreach (['Online now' => $status['players'], 'Plugins' => SHOW_PLUGINS ? $status['plugins'] : []] as $label => $names): ?>
+            <?php if ($names): ?>
+                <h2><?= $label ?></h2>
+                <ul>
+                    <?php foreach ($names as $name): ?>
+                        <li><?= html($name) ?></li>
+                    <?php endforeach; ?>
+                </ul>
+            <?php endif; ?>
+        <?php endforeach; ?>
     <?php endif; ?>
 </body>
 </html>
